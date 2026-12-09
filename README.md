@@ -411,6 +411,11 @@ required):
 
 Typing an env var name directly (e.g. `MODEL_PROFILE_CHEAP`) still works too.
 
+Profiles normally live in the per-project `.env`. For a **machine-level profile
+you always want available** (e.g. a local llama.cpp/Ollama server), put it in
+`~/.wells/.env` and list it under `MODEL_PROFILES_GLOBAL` — Wells merges those
+into `MODEL_PROFILES` no matter which folder it is launched from.
+
 Optional provider packages are imported lazily — the harness runs out-of-the-box
 with only `langchain-openai` (the OpenAI-compatible path covers Z.ai, OpenAI,
 OpenRouter, Together, Groq, Fireworks, local vLLM, Ollama's OpenAI shim, …).
@@ -1634,6 +1639,7 @@ specifically to avoid colliding with that package.</sup>
 | `MODEL_PROFILE` | `zai` | Active profile for main reasoning/coding |
 | `MODEL_PROFILE_CHEAP` | _(blank)_ | Profile for low-stakes subtasks (defaults to active) |
 | `MODEL_<name>` / `API_KEY_<name>` / `BASE_URL_<name>` | — | Per-profile model, key, endpoint |
+| `MODEL_PROFILES_GLOBAL` | _(blank)_ | Machine-level profiles (from `~/.wells/.env`) always merged into `MODEL_PROFILES` |
 | `MODEL_PRICE_<name>` | _(rate table)_ | Exact $/1M rates: `in,out` |
 | `WORKSPACE_ROOT` | `cwd` | Directory the agent is confined to |
 | `HARNESS_SAFETY` | `auto` | `auto` / `approve` / `dryrun` (or use `/mode`) |

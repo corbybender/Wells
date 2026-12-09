@@ -574,3 +574,13 @@ def test_mask_short_and_long():
     assert settings.mask("sk-1234567890abcdef").startswith("sk-")
     assert settings.mask("sk-1234567890abcdef").endswith("def")
     assert "*" in settings.mask("sk-1234567890abcdef")
+
+
+def test_merge_model_profiles_additive():
+    """Global profiles (MODEL_PROFILES_GLOBAL) are appended without clobbering
+    the project's list, and are deduplicated."""
+    assert config._merge_model_profiles("zai,deepseek", "qwen_local") == "zai,deepseek,qwen_local"
+    assert config._merge_model_profiles("zai,qwen_local", "qwen_local") == "zai,qwen_local"
+    assert config._merge_model_profiles("", "qwen_local") == "qwen_local"
+    assert config._merge_model_profiles("zai", "") == "zai"
+    assert config._merge_model_profiles("", "") == ""

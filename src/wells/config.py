@@ -61,6 +61,14 @@ def _configure_ca_bundle() -> None:
 
 
 _configure_ca_bundle()
+
+# User-level global config (~/.wells/.env), loaded first so the package and
+# project .env files below override it on conflict. MODEL_PROFILES_GLOBAL is
+# the one additive exception — see the merge after the workspace .env load.
+_user_env_path = Path.home() / ".wells" / ".env"
+if _user_env_path.is_file():
+    load_dotenv(_user_env_path, override=False)
+
 # Load .env from the Wells package directory (where it's installed).
 # When wells is installed at Q:\payload\nopayload\Wells,
 # config.py is at Wells/src/wells/config.py,
@@ -68,6 +76,35 @@ _configure_ca_bundle()
 _wells_root = Path(__file__).parent.parent.parent
 _env_path = _wells_root / ".env"
 load_dotenv(_env_path)
+
+# Workspace root is determined up front (env var or cwd) so its .env — the
+# per-project config — is loaded BEFORE the profile constants below. It used to
+# load after them, so an installed `wells` (which has no package-root .env)
+# silently ignored every per-project profile setting.
+WORKSPACE_ROOT: str = os.getenv("WORKSPACE_ROOT", os.getcwd()).strip() or os.getcwd()
+WORKSPACE_ROOT_INVALID: str = ""
+if not os.path.isdir(WORKSPACE_ROOT):
+    WORKSPACE_ROOT_INVALID = WORKSPACE_ROOT
+    WORKSPACE_ROOT = os.getcwd()
+load_dotenv(dotenv_path=Path(WORKSPACE_ROOT) / ".env", override=False)
+
+# Additive profile merge: the project's MODEL_PROFILES first, then any
+# machine-level ones named in MODEL_PROFILES_GLOBAL (~/.wells/.env) that are
+# not already present — so a local server is selectable from any folder.
+def _merge_model_profiles(project: str, global_: str) -> str:
+    """Union of ``project``'s profiles with the global ones, order preserved."""
+    project_names = [p.strip() for p in project.split(",") if p.strip()]
+    global_names = [p.strip() for p in global_.split(",") if p.strip()]
+    return ",".join(
+        dict.fromkeys(project_names + [g for g in global_names if g not in project_names])
+    )
+
+
+_global_profiles = os.environ.get("MODEL_PROFILES_GLOBAL", "")
+if _global_profiles.strip():
+    os.environ["MODEL_PROFILES"] = _merge_model_profiles(
+        os.environ.get("MODEL_PROFILES", "zai"), _global_profiles
+    )
 
 from wells import providers  # noqa: E402 (must run after load_dotenv)
 from wells.tokens import TokenBudget  # noqa: E402
@@ -174,22 +211,9 @@ CHEAP_TASKS = {
 }
 
 # --- Agentic execution configuration (Layer 1/2) -------------------------
-# Workspace root: tools are confined to this directory (prevents path escapes).
-# A WORKSPACE_ROOT that doesn't exist (an .env copied from another machine, a
-# deleted project dir) would make EVERY shell command fail with WinError 267 /
-# FileNotFoundError — subprocess cwd must exist. Fall back to the current
-# directory and record the bad value so the UI/doctor can surface it.
-WORKSPACE_ROOT: str = os.getenv("WORKSPACE_ROOT", os.getcwd()).strip() or os.getcwd()
-WORKSPACE_ROOT_INVALID: str = ""
-if not os.path.isdir(WORKSPACE_ROOT):
-    WORKSPACE_ROOT_INVALID = WORKSPACE_ROOT
-    WORKSPACE_ROOT = os.getcwd()
-
-# Load .env from the workspace root (the project directory wells operates on)
-# so that per-project env vars (API_KEY_gemini, MODEL_PROFILE, etc.) are
-# picked up. This runs after WORKSPACE_ROOT is finalized so it loads the
-# correct project's .env regardless of where the launcher cds to.
-load_dotenv(dotenv_path=Path(WORKSPACE_ROOT) / ".env", override=False)
+# WORKSPACE_ROOT and the workspace .env are loaded near the top of this module
+# (right after the package .env), so per-project settings reach the profile
+# constants below. See _user_env_path / _global_profiles / WORKSPACE_ROOT above.
 
 # Safety policy for writes/shell. One of: auto | approve | dryrun.
 #   auto    - execute immediately, confined to WORKSPACE_ROOT
