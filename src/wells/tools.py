@@ -1004,6 +1004,90 @@ EXEC_TOOLS: list[ToolDef] = [
 
 ALL_TOOLS: list[ToolDef] = READ_TOOLS + WRITE_TOOLS + EXEC_TOOLS
 
+
+# ---------------------------------------------------------------------------
+# Progressive tool menu — small local models get a core set plus named groups
+# they load on demand. Instead of ~2,000 tokens of tool schemas on every call,
+# only the core tools are advertised; the rest is grouped and pulled in when
+# the model asks for it (or when it reaches for a tool and the harness unlocks
+# that tool's group on its behalf). See executor._reload_tools.
+# ---------------------------------------------------------------------------
+
+# Always advertised. Small enough for a weak model to keep straight, and
+# enough to do most coding work: read/search, edit, run, test.
+CORE_TOOL_NAMES = frozenset({
+    "read_file", "list_dir", "glob", "grep", "find_symbol",
+    "write_file", "edit_file", "run_command", "run_tests",
+})
+
+TOOL_GROUPS: dict[str, frozenset[str]] = {
+    "index": frozenset({
+        "find_references", "find_callers", "search_symbols",
+        "list_symbols", "semantic_search",
+    }),
+    "skills": frozenset({"load_skill"}),
+    "subagent": frozenset({"parallel_research", "spawn_subagent"}),
+    "background": frozenset({"bg_start", "bg_status", "bg_collect"}),
+    "web": frozenset({"web_search", "fetch_url"}),
+    "browser": frozenset({
+        "browser_navigate", "browser_click", "browser_type",
+        "browser_read", "browser_screenshot",
+    }),
+    "code": frozenset({"run_code", "program"}),
+    "todo": frozenset({"update_todos"}),
+}
+
+# One-line summaries used to advertise a group without its schemas.
+GROUP_BLURBS: dict[str, str] = {
+    "index": "deeper code search: references, callers, symbol search, semantic search",
+    "skills": "load a skill's full instructions",
+    "subagent": "spawn parallel or focused sub-agents",
+    "background": "start background agents and collect their reports",
+    "web": "search the web and fetch URLs",
+    "browser": "drive a real browser: navigate, click, type, screenshot",
+    "code": "run a Python snippet or a program that composes tool calls",
+    "todo": "maintain your task breakdown",
+    "mcp": "tools provided by connected MCP servers",
+}
+
+
+def tool_group(name: str) -> str | None:
+    """The group a tool belongs to, or None when it is always-offered (core).
+
+    Anything not in a known group — MCP and other dynamically registered
+    tools — lands in the catch-all ``"mcp"`` group.
+    """
+    if name in CORE_TOOL_NAMES:
+        return None
+    for group, names in TOOL_GROUPS.items():
+        if name in names:
+            return group
+    return "mcp"
+
+
+def groups_available(toolset: list[ToolDef]) -> dict[str, list[str]]:
+    """Map each group with members in ``toolset`` to those members' names."""
+    out: dict[str, list[str]] = {}
+    for t in toolset:
+        group = tool_group(t.name)
+        if group is None:
+            continue
+        out.setdefault(group, []).append(t.name)
+    return out
+
+
+def offered_subset(
+    toolset: list[ToolDef], loaded_groups: set[str] | frozenset[str]
+) -> list[ToolDef]:
+    """The tools currently offered: core plus any loaded groups, intersected
+    with ``toolset`` (the caller's authoritative set)."""
+    loaded = set(loaded_groups)
+    return [
+        t for t in toolset
+        if tool_group(t.name) is None or tool_group(t.name) in loaded
+    ]
+
+
 # Whether the optional feature tools have been successfully registered. Set to
 # True once both codeact + background modules load cleanly. Until then,
 # dispatch() retries (handles the circular-import case where background.py is

@@ -207,6 +207,30 @@ def _tool_catalog(toolset: list[tools.ToolDef]) -> str:
 
 _FINAL_ANSWER_TOOL = "final_answer"
 
+# The pseudo-tool a model uses to unlock more of its toolset in groups (see
+# tools.CORE_TOOL_NAMES / TOOL_GROUPS). Handled by the executor loop before
+# dispatch; never registered, so its handler is never called.
+_LOAD_TOOLS_DEF = tools.ToolDef(
+    name="load_tools",
+    description=(
+        "Unlock more tools by group. Pass one or more group names from the "
+        "TOOL GROUPS list; those tools become available on your next reply."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "groups": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "tool group names to unlock (e.g. browser, web)",
+            }
+        },
+        "required": ["groups"],
+    },
+    handler=None,
+    mutating=False,
+)
+
 
 def _structured_output_schema(toolset: list[tools.ToolDef]) -> dict:
     """JSON schema constraining a reply to {"name": <known tool>, "args": {...}}."""
@@ -281,6 +305,7 @@ def _system_prompt(
     workspace: str | None = None,
     compact: bool = False,
     structured: bool = False,
+    lazy_groups: dict[str, str] | None = None,
 ) -> str:
     catalog = _tool_catalog(toolset)
     plan_note = (
@@ -343,6 +368,21 @@ def _system_prompt(
                 '<tool_call>{"name": "write_file", "args": {"path": "hello.py", '
                 '"content": "print(\'hi\')\\n"}}</tool_call>\n'
             )
+    # In progressive (lazy) mode the full toolset is NOT advertised: only the
+    # core tools above plus a cheap list of loadable groups. Unlocking a group
+    # costs one load_tools call, not ~2,000 tokens of schemas on every turn.
+    lazy_note = ""
+    if lazy_groups is not None:
+        lines = [
+            "\nTOOL GROUPS — more tools are one load_tools call away:",
+        ]
+        for group, blurb in lazy_groups.items():
+            lines.append(f"- {group}: {blurb}")
+        lines.append(
+            'Call load_tools with the group names you need, e.g. load_tools("web", "browser").'
+        )
+        lazy_note = "\n".join(lines) + "\n"
+
     base = f"""You are an autonomous software engineering agent working inside a real code repository.
 You operate by calling tools to read files, search code, make edits, and run commands/tests,
 then observing the results, until the task is complete.
@@ -359,7 +399,7 @@ TASK:
 
 AVAILABLE TOOLS:
 {catalog}
-{plan_note}
+{lazy_note}{plan_note}
 {rules_block}
 WORKING RULES:
 1. Index-first lookup: when you need to find where a function/class/variable is defined,
@@ -1516,7 +1556,7 @@ def _run_executor_impl(
     # this is the free, always-safe mitigation).
     model_label = config.providers.load_profile(profile)
     compact_prompt = bool(
-        model_label and config.providers._looks_like_local_ollama(model_label)
+        model_label and config.providers._looks_like_local_endpoint(model_label)
     )
     # An explicit max_steps arg or MAX_TOOL_STEPS env always wins. Otherwise,
     # a local/tunneled Ollama profile gets a real cap instead of running
@@ -1528,42 +1568,76 @@ def _run_executor_impl(
     # default, so the safety-drop pipeline actually matches what it can hold.
     ctx_drop_threshold, ctx_drop_target = _effective_ctx_budget(compact_prompt)
 
-    # Try structured outputs first (local Ollama: grammar-enforced tool-call
-    # JSON), then native tool schemas, then text fallback.
     llm = (
         config.get_llm_for_task("coding", temperature=temperature)
         if profile == config.ACTIVE_PROFILE
         else config.providers.get_chat_model(profile, temperature=temperature)
     )
     plain_llm = llm  # unbound original, kept for the structured-mode fallback
-    structured_llm = (
-        _try_bind_structured(llm, model_label, toolset)
-        if config.STRUCTURED_OUTPUTS
-        else None
-    )
-    structured_mode = structured_llm is not None
-    if structured_mode:
-        llm = structured_llm
-        native_tools = False
-    else:
-        bound = _try_bind_tools(llm, toolset)
-        native_tools = bound is not None
-        if native_tools:
-            llm = bound
+
+    # ── Progressive tool menu (lazy tools) ─────────────────────────────────
+    # On for locally-served models (llama.cpp, vLLM, LM Studio, Ollama — and
+    # forced with WELLS_LAZY_TOOLS=1), off for cloud. Cloud keeps the full menu:
+    # it handles 30 tools and its prompt is cache-cheap. Weak local models get
+    # a small core set plus on-demand groups instead of ~2,000 tokens of
+    # schemas on every call.
+    lazy = config.LAZY_TOOLS
+    if lazy is None:
+        lazy = bool(
+            model_label and config.providers._looks_like_local_endpoint(model_label)
+        )
+    _loaded_groups: set[str] = set()
+    _offered = tools.offered_subset(toolset, _loaded_groups) if lazy else toolset
+    _offered_names = {t.name for t in _offered}
+    _avail_groups = tools.groups_available(toolset) if lazy else {}
+    _lazy_groups = {g: tools.GROUP_BLURBS.get(g, g) for g in sorted(_avail_groups)}
+
+    structured_mode = False
+    native_tools = False
     _structured_fallback_used = False
+    system = ""
 
-    system = _system_prompt(
-        task,
-        toolset,
-        plan_mode=ctx.plan_mode,
-        workspace=ctx.workspace,
-        compact=compact_prompt,
-        structured=structured_mode,
-    )
-    if system_prefix:
-        system = f"{system_prefix}\n\n{system}"
+    def _reload_tools() -> None:
+        """(Re)bind the model and rebuild the system prompt for the currently
+        offered toolset. Called at startup, when a group is unlocked, and when
+        a structured request is rejected by the server. ``plain_llm`` is the
+        unbound model of the CURRENT profile (updated on escalation)."""
+        nonlocal llm, native_tools, structured_mode, _offered, _offered_names, system
+        nonlocal messages
+        if lazy:
+            _offered = tools.offered_subset(toolset, _loaded_groups)
+            _offered_names = {t.name for t in _offered}
+        bindset = [*_offered, _LOAD_TOOLS_DEF] if lazy else _offered
+        structured_llm = (
+            _try_bind_structured(plain_llm, model_label, bindset)
+            if config.STRUCTURED_OUTPUTS and not _structured_fallback_used
+            else None
+        )
+        if structured_llm is not None:
+            llm = structured_llm
+            structured_mode = True
+            native_tools = False
+        else:
+            bound = _try_bind_tools(plain_llm, bindset)
+            native_tools = bound is not None
+            structured_mode = False
+            llm = bound if native_tools else plain_llm
+        system = _system_prompt(
+            task,
+            _offered,
+            plan_mode=ctx.plan_mode,
+            workspace=ctx.workspace,
+            compact=compact_prompt,
+            structured=structured_mode,
+            lazy_groups=_lazy_groups if lazy else None,
+        )
+        if system_prefix:
+            system = f"{system_prefix}\n\n{system}"
+        messages[0] = SystemMessage(content=system)
 
-    messages: list[BaseMessage] = [SystemMessage(content=system)]
+    messages = [SystemMessage(content="")]
+    _reload_tools()
+
     if seed_messages:
         messages.extend(seed_messages)
     elif images:
@@ -1655,6 +1729,8 @@ def _run_executor_impl(
     _unknown_tool_streak = 0  # consecutive calls to a name not in toolset
     _bad_call_streak = 0  # consecutive tool calls whose JSON failed to parse
     _known_tool_names = {t.name for t in toolset}
+    if lazy:
+        _known_tool_names.add(_LOAD_TOOLS_DEF.name)
     _file_write_history: dict[str, str] = {}  # path → most recent full content written
     _drift_streak = 0  # consecutive low-similarity full rewrites of one path
     _drift_path: str | None = None
@@ -1707,6 +1783,7 @@ def _run_executor_impl(
         per run: if the strong model gets stuck too, the run stops for real.
         """
         nonlocal llm, native_tools, structured_mode, model_name, _escalated
+        nonlocal plain_llm, model_label
         nonlocal _unknown_tool_streak, _last_call_repeat, _last_call_key
         nonlocal _bad_call_streak
         nonlocal _drift_streak, _drift_path, compact_prompt
@@ -1724,36 +1801,15 @@ def _run_executor_impl(
         except Exception:
             return False
         _escalated = True
-        structured = (
-            _try_bind_structured(new_llm, esc_profile, toolset)
-            if config.STRUCTURED_OUTPUTS
-            else None
+        # Swap the unbound model and profile before the shared reload, so the
+        # new model is bound and prompted exactly like the original one was.
+        plain_llm = new_llm
+        model_label = esc_profile
+        compact_prompt = bool(
+            config.providers._looks_like_local_endpoint(esc_profile)
         )
-        if structured is not None:
-            llm = structured
-            structured_mode = True
-            native_tools = False
-        else:
-            structured_mode = False
-            bound = _try_bind_tools(new_llm, toolset)
-            native_tools = bound is not None
-            llm = bound if native_tools else new_llm
-        # The new model may have a completely different context budget and
-        # calling convention — rebuild the system prompt to match (this
-        # invalidates the prompt cache once, which a model swap does anyway).
-        compact_prompt = bool(config.providers._looks_like_local_ollama(esc_profile))
         ctx_drop_threshold, ctx_drop_target = _effective_ctx_budget(compact_prompt)
-        new_system = _system_prompt(
-            task,
-            toolset,
-            plan_mode=ctx.plan_mode,
-            workspace=ctx.workspace,
-            compact=compact_prompt,
-            structured=structured_mode,
-        )
-        if system_prefix:
-            new_system = f"{system_prefix}\n\n{new_system}"
-        messages[0] = SystemMessage(content=new_system)
+        _reload_tools()
         model_name = esc_profile.label()
         # Fresh slate for the loop detectors — they described the old model.
         _unknown_tool_streak = 0
@@ -1879,12 +1935,7 @@ def _run_executor_impl(
                 # text fallback) once per run rather than failing the task
                 # over a format negotiation.
                 _structured_fallback_used = True
-                structured_mode = False
-                llm = plain_llm
-                bound = _try_bind_tools(llm, toolset)
-                native_tools = bound is not None
-                if native_tools:
-                    llm = bound
+                _reload_tools()
                 _ui(
                     "warn",
                     "  [yellow]⚠ structured output rejected by the "
@@ -2349,6 +2400,55 @@ def _run_executor_impl(
 
             _bad_call_streak = 0  # a parsed call clears the malformed-call streak
 
+            if lazy and name == _LOAD_TOOLS_DEF.name:
+                # Unlock tool groups on demand. Strict: only groups this run's
+                # toolset actually contains are unlocked; the rest is ignored
+                # with a reason. Never grows beyond the caller's toolset.
+                requested = args.get("groups") or []
+                if isinstance(requested, str):
+                    requested = [requested]
+                requested = [
+                    str(g).strip().lower() for g in requested if str(g).strip()
+                ]
+                added: list[str] = []
+                ignored: list[str] = []
+                for g in requested:
+                    if g in _avail_groups and g not in _loaded_groups:
+                        _loaded_groups.add(g)
+                        added.append(g)
+                    else:
+                        ignored.append(g)
+                _reload_tools()
+                if added:
+                    names = sorted(
+                        n for g in added for n in (_avail_groups.get(g) or [])
+                    )
+                    obs = (
+                        f"Unlocked tool group(s): {', '.join(added)}.\n"
+                        f"Now available: {', '.join(names) or '(none)'}.\n"
+                    )
+                else:
+                    obs = "No new tools unlocked.\n"
+                obs += "Available groups: " + ", ".join(sorted(_avail_groups)) + ".\n"
+                if ignored:
+                    obs += (
+                        "Ignored (unknown or already loaded): "
+                        f"{', '.join(ignored)}."
+                    )
+                obs += "\nContinue with your task."
+                history.append(
+                    {
+                        "name": name,
+                        "args": args,
+                        "ok": True,
+                        "output_preview": obs[:200],
+                    }
+                )
+                messages.append(
+                    _tool_message(obs, tool_call_id=tcid, name=name, ai_message=resp)
+                )
+                continue
+
             _tool_meta[tcid] = (name, args)
 
             # ── The run's toolset is authoritative ────────────────────────────
@@ -2361,6 +2461,21 @@ def _run_executor_impl(
             # the prefetch or a handler; it still feeds the invented-name
             # streak that stops a model which keeps trying.
             _out_of_scope = name not in _known_tool_names
+
+            if lazy and not _out_of_scope and name not in _offered_names:
+                # A real tool the run allows but which is not offered yet — a
+                # small model that reached for it without calling load_tools.
+                # Unlock its whole group rather than refusing, then run the
+                # call this same turn.
+                group = tools.tool_group(name)
+                if group and group in _avail_groups and group not in _loaded_groups:
+                    _loaded_groups.add(group)
+                    _reload_tools()
+                    _ui(
+                        "warn",
+                        f"  [dim]🔓 unlocked tool group '{group}' "
+                        f"(needed for {name})[/dim]",
+                    )
 
             # ── Repeat-call tracking (feeds the stuck-loop backstop below) ──
             # Unlike _fail_patterns (which only counts *failed* shell commands),

@@ -291,6 +291,15 @@ PLAN_MODE: bool = os.getenv("PLAN_MODE", "0") not in ("0", "false", "no", "")
 # Stream output to the console during generation if the model supports it.
 STREAM_OUTPUT: bool = os.getenv("STREAM_OUTPUT", "1") not in ("0", "false", "no", "")
 
+# Progressive tool menu (see tools.CORE_TOOL_NAMES / TOOL_GROUPS): offer a small
+# core toolset and let the model unlock the rest in groups as it needs them.
+# None = auto (on for locally-served models, off for cloud); else forced on/off.
+_LAZY_TOOLS_RAW = os.getenv("WELLS_LAZY_TOOLS", "").strip().lower()
+LAZY_TOOLS: bool | None = (
+    False if _LAZY_TOOLS_RAW in ("0", "false", "no", "off")
+    else True if _LAZY_TOOLS_RAW in ("1", "true", "yes", "on")
+    else None
+)
 # Repetition kill-switch: for local (compact-prompt) profiles, stream the
 # generation internally and abort it the moment the output degenerates into
 # verbatim self-repetition ("I will now fix it. I will now fix it. ..." —

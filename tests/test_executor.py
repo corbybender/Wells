@@ -2237,6 +2237,108 @@ def test_loop_read_only_run_cannot_write_through_code_block_salvage(
     assert result.steps_taken == 0
 
 
+# ---------------------------------------------------------------------------
+# Progressive tool menu (lazy tools) — small local models get core + groups
+# ---------------------------------------------------------------------------
+
+
+def _system_prompt_of(result) -> str:
+    return result.messages[0].content
+
+
+def test_loop_lazy_offers_core_then_loads_groups(ctx: tools.ToolContext):
+    """WELLS_LAZY_TOOLS: only the core tools (plus load_tools) are offered at
+    first; load_tools("todo") unlocks the todo group for later turns."""
+    LEDGER.reset()
+    bound: list[list[str]] = []
+
+    def _bind(llm, ts):
+        bound.append([t.name for t in ts])
+        return object()
+
+    script = [
+        AIMessage(content='<tool_call>{"name": "load_tools", "args": {"groups": ["todo"]}}</tool_call>'),
+        AIMessage(content="done"),
+    ]
+    with (
+        patch.object(config, "LAZY_TOOLS", True),
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted(script)),
+        patch.object(executor, "_try_bind_tools", side_effect=_bind),
+    ):
+        result = executor.run_executor(task="x", ctx=ctx, max_steps=6, step_label="t")
+
+    initial = bound[0]
+    assert "load_tools" in initial
+    assert "read_file" in initial and "write_file" in initial
+    assert "update_todos" not in initial and "web_search" not in initial
+    # After the group is unlocked, the bind set grows (and only by that group).
+    assert "update_todos" in bound[-1] and "web_search" not in bound[-1]
+    sys = _system_prompt_of(result)
+    assert "TOOL GROUPS" in sys and "load_tools" in sys
+    assert "update_todos" in sys  # the unlocked group's tools are now listed
+    assert "browser_navigate" not in sys  # never-unlocked groups are not
+    assert any(c["name"] == "load_tools" and c["ok"] for c in result.tool_calls)
+
+
+def test_loop_lazy_autoloads_group_when_model_guesses(ctx: tools.ToolContext):
+    """A model that reaches for update_todos without calling load_tools gets
+    its group unlocked and the call runs the same turn — never refused."""
+    LEDGER.reset()
+    script = [
+        AIMessage(content='<tool_call>{"name": "update_todos", "args": {"items": [{"content": "a", "status": "pending"}]}}</tool_call>'),
+        AIMessage(content="done"),
+    ]
+    with (
+        patch.object(config, "LAZY_TOOLS", True),
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted(script)),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+    ):
+        result = executor.run_executor(task="x", ctx=ctx, max_steps=6, step_label="t")
+    assert result.stopped_reason == "done"
+    assert any(c["name"] == "update_todos" and c["ok"] for c in result.tool_calls)
+
+
+def test_loop_lazy_ignores_unknown_group(ctx: tools.ToolContext):
+    """load_tools with a group this run doesn't have is ignored, not fatal."""
+    LEDGER.reset()
+    script = [
+        AIMessage(content='<tool_call>{"name": "load_tools", "args": {"groups": ["nonexistent"]}}</tool_call>'),
+        AIMessage(content="done"),
+    ]
+    with (
+        patch.object(config, "LAZY_TOOLS", True),
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted(script)),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+    ):
+        result = executor.run_executor(task="x", ctx=ctx, max_steps=6, step_label="t")
+    assert result.stopped_reason == "done"
+    c = next(c for c in result.tool_calls if c["name"] == "load_tools")
+    assert c["ok"] and "Ignored" in c["output_preview"]
+
+
+def test_loop_lazy_still_refuses_tools_outside_the_toolset(
+    ctx: tools.ToolContext, workspace: Path
+):
+    """Progressive loading must never exceed the caller's toolset: a read-only
+    run that names write_file is refused, not auto-loaded."""
+    LEDGER.reset()
+    script = [
+        AIMessage(content='<tool_call>{"name": "write_file", "args": {"path": "x.txt", "content": "hi"}}</tool_call>'),
+        AIMessage(content="done"),
+    ]
+    with (
+        patch.object(config, "LAZY_TOOLS", True),
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted(script)),
+        patch.object(executor, "_try_bind_tools", return_value=None),
+    ):
+        result = executor.run_executor(
+            task="summarize", ctx=ctx,
+            toolset=tools.registry(include_mutating=False), max_steps=6, step_label="t",
+        )
+    assert not (workspace / "x.txt").exists()
+    assert not any(c["ok"] for c in result.tool_calls)
+
+
 def test_loop_plan_mode_simulates_writes(ctx: tools.ToolContext, workspace: Path):
     LEDGER.reset()
     ctx.plan_mode = True

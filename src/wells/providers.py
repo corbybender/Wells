@@ -250,6 +250,30 @@ def _looks_like_local_ollama(profile: ProviderProfile) -> bool:
     return _env(f"LOCAL_OLLAMA_{profile.name}") not in ("", "0", "false", "False")
 
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}
+
+
+def _looks_like_local_endpoint(profile: ProviderProfile | None) -> bool:
+    """True for any locally-served model: Ollama, a loopback OpenAI-compatible
+    server (llama.cpp, vLLM, LM Studio, …), or an explicitly flagged profile.
+
+    ``_looks_like_local_ollama`` stays narrow on purpose (it gates Ollama-only
+    behaviour); this broader check selects the local-model prompt/steps/stream
+    budget and the progressive tool menu for servers Ollama detection misses.
+    """
+    if profile is None:
+        return False
+    if _looks_like_local_ollama(profile):
+        return True
+    try:
+        from urllib.parse import urlparse
+
+        host = (urlparse(profile.base_url or "").hostname or "").lower()
+    except Exception:
+        host = ""
+    return host in _LOOPBACK_HOSTS
+
+
 def warm_ollama_context(
     profile: ProviderProfile, *, num_ctx: int, keep_alive: str = ""
 ) -> None:
