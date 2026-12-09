@@ -5,6 +5,30 @@ Edit or prune freely; it is version-controlled with the code.
 
 ## Lessons Learned
 
+### 2026-12-09 — progressive tool menu + two model-boundary holes (0.5.1 candidates)
+- dispatch() resolves tool names against the GLOBAL registry, so a model in a
+  read-only run (planner/tester/reviewer/subagent) that named write_file or
+  run_command had them EXECUTED — a write + a shell command ran in a read-only
+  role. The run's toolset is now authoritative: refused before rules/hooks/
+  dispatch, and code-block salvage is gated the same way.
+- A native tool call whose args won't parse lands in LangChain's
+  invalid_tool_calls with tool_calls empty — read as "no call", it ended runs
+  as "(no output)" or (0.5.0, conversational route) accepted the prose as the
+  final answer. Malformed native calls now hit the parse-error path under their
+  own id; endless malformed calls are bounded (escalate/stop at 6).
+- WELLS_LAZY_TOOLS=auto: weak local models — now detected as ANY loopback
+  endpoint (llama.cpp/vLLM/LM Studio), not just Ollama — advertise a 9-tool
+  core set + a one-line group index + load_tools; groups unlock on demand, or
+  automatically when the model names an allowed-but-unoffered tool. Never grows
+  past the caller's toolset. System prompt 3,246 -> 2,212 tokens (32%) on the
+  30-tool menu. Cloud/bench unchanged (lazy off for non-local). Startup/fallback/
+  escalation binding unified into _reload_tools().
+- Live probe (qwen3.6-35b-a3b via llama.cpp 127.0.0.1:8080, CPU): native tool
+  calls work cleanly — correct tool + args, first try. The real pain is prompt
+  cost: ~55 tok/s prefill -> ~70s per run reading the ~3.7k prompt, and a
+  no-tool question on the pipeline route still burns 2 stall nudges (the
+  conversational route fixes it: 8s vs 213s).
+
 ### 2026-12-09 — "hi" cost 3 model calls and a list_dir: the stall nudge is a guard with a false positive
 - A first reply with text and no tool call was treated as a protocol
   violation on every route. But the interactive auto route (`cli._run_auto`)

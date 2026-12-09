@@ -810,6 +810,12 @@ body** on demand via the `load_skill` tool — *only when a request matches that
 skill*. Context stays small and focused; domain how-to scales without bloating
 every call.
 
+The same principle now covers the **tool menu** for weak local models. Wells
+advertises every tool by default; with `WELLS_LAZY_TOOLS` a small core set is
+advertised and the rest are grouped, unlocked on demand via
+`load_tools("browser", …)` — or automatically the moment the model reaches for
+a grouped tool. See the `WELLS_LAZY_TOOLS` row below.
+
 This is the natural complement to `AGENTS.md` memory:
 
 | | `AGENTS.md` (project memory) | Skills |
@@ -1654,6 +1660,7 @@ specifically to avoid colliding with that package.</sup>
 | `WELLS_PRINCIPLES` | _(bundled)_ | Path to a custom AGENT.md constitution |
 | `BLOCKED_COMMANDS` | _(see source)_ | `\|`-separated regex patterns always refused |
 | `WELLS_MASK_BATCH` | `4` | Batch-stable masking: don't re-mask until the cutoff has advanced this many rounds past the last batch (0 = mask every round, the old behavior) |
+| `WELLS_LAZY_TOOLS` | `auto` | Progressive tool menu: advertise a small core toolset and unlock the rest in groups via `load_tools` (`auto` = local models only; `1`/`0` force on/off) |
 | `WELLS_SKILLS` | `1` | Discover `skills/<name>/SKILL.md` and expose `load_skill` (on/off) |
 | `WELLS_SKILLS_PATHS` | _(blank)_ | Extra skill search dirs (path-separator list) |
 | `WELLS_REFLECTIONS` | `1` | Capture failure critiques to `.wells/reflections.md` and inject them into the planner (Reflexion) |
