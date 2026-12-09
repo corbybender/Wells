@@ -2039,6 +2039,204 @@ def test_salvage_still_writes_a_file_named_by_the_request_itself(
     assert result.tool_calls[0]["salvaged"] is True
 
 
+# ---------------------------------------------------------------------------
+# A malformed native tool call is still a call
+# ---------------------------------------------------------------------------
+
+# What an OpenAI-style provider sends when a NATIVE tool call's arguments are
+# not valid JSON. LangChain parks the attempt in ``invalid_tool_calls`` and
+# leaves ``tool_calls`` empty.
+_RAW_BAD_CALL = [
+    {"id": "c-bad", "type": "function", "function": {"name": "read_file", "arguments": "{not valid json"}}
+]
+
+
+def _malformed_call(content: str = "") -> AIMessage:
+    return AIMessage(content=content, additional_kwargs={"tool_calls": _RAW_BAD_CALL})
+
+
+def _parse_corrections(result) -> list[ToolMessage]:
+    return [
+        m for m in result.messages
+        if isinstance(m, ToolMessage) and "failed to parse" in (m.content or "")
+    ]
+
+
+def test_loop_malformed_native_call_is_corrected_not_taken_as_a_final_answer(
+    ctx: tools.ToolContext,
+):
+    """Regression in v0.5.0, found while reviewing the tool-call adapter design
+    (2026-12-09). The conversational route accepted a reply's prose as FINAL
+    whenever no *valid* tool call had been parsed — but here the model tried to
+    call a tool and merely mangled its arguments, so "Let me look at that file
+    first." ended the run with nothing done. A malformed call is a call: the
+    model gets its own broken arguments back and the run continues."""
+    LEDGER.reset()
+    script = [
+        _malformed_call("Let me look at that file first."),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "read_file", "args": {"path": "maths.py"}, "id": "c2"}],
+        ),
+        AIMessage(content="Done: read the file."),
+    ]
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted(script)),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+    ):
+        result = executor.run_executor(
+            task="fix add()", ctx=ctx, max_steps=6, step_label="t",
+            conversational=True, request="fix add()",
+        )
+    assert result.stopped_reason == "done"
+    assert result.summary == "Done: read the file."
+    assert [c["name"] for c in result.tool_calls] == ["?", "read_file"]
+    # The correction is a tool result paired with the call the model made.
+    (correction,) = _parse_corrections(result)
+    assert correction.tool_call_id == "c-bad"
+    assert "{not valid json" in correction.content
+
+
+def test_loop_silent_malformed_native_call_gets_a_correction(ctx: tools.ToolContext):
+    """No prose either. This used to end the run with "(no output)": an empty
+    tool_calls list read as a finished turn."""
+    LEDGER.reset()
+    script = [
+        _malformed_call(),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "read_file", "args": {"path": "maths.py"}, "id": "c2"}],
+        ),
+        AIMessage(content="Done."),
+    ]
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted(script)),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+    ):
+        result = executor.run_executor(
+            task="fix add()", ctx=ctx, max_steps=6, step_label="t"
+        )
+    assert result.summary == "Done."
+    assert result.steps_taken == 2  # the refused call, then the real one
+    assert len(_parse_corrections(result)) == 1
+
+
+def test_loop_answers_every_native_call_in_a_mixed_batch(ctx: tools.ToolContext):
+    """One good call and one malformed one in the same reply: the good one
+    runs, and the malformed one still gets a tool result under ITS id — a
+    strict provider rejects the next request unless every tool-call id in the
+    assistant message is answered."""
+    LEDGER.reset()
+    script = [
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "list_dir", "args": {"path": "."}, "id": "c-ok"}],
+            invalid_tool_calls=[
+                {"name": "read_file", "args": "{not valid json", "id": "c-bad", "error": None}
+            ],
+        ),
+        AIMessage(content="Done."),
+    ]
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted(script)),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+    ):
+        result = executor.run_executor(
+            task="list", ctx=ctx, max_steps=6, step_label="t"
+        )
+    assert [c["name"] for c in result.tool_calls] == ["list_dir", "?"]
+    answered = [m.tool_call_id for m in result.messages if isinstance(m, ToolMessage)]
+    assert answered == ["c-ok", "c-bad"]
+
+
+def test_loop_stops_on_endless_malformed_calls(ctx: tools.ToolContext):
+    """Bounded: a model whose tool calls never parse cannot loop forever on
+    the correction (the step cap is unlimited by default). Same shape as the
+    invented-name streak."""
+    LEDGER.reset()
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted([_malformed_call()] * 30)),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+    ):
+        result = executor.run_executor(task="x", ctx=ctx, max_steps=0, step_label="t")
+    assert result.stopped_reason == "stuck_loop"
+    assert result.steps_taken == 6
+
+
+# ---------------------------------------------------------------------------
+# The run's toolset is authoritative
+# ---------------------------------------------------------------------------
+
+
+def test_loop_never_dispatches_a_tool_the_run_was_not_offered(
+    ctx: tools.ToolContext, workspace: Path
+):
+    """Reproduced 2026-12-09 while reviewing the tool-call adapter design.
+    dispatch() resolves names against the GLOBAL registry, so a model in a
+    READ-ONLY run (planner, reviewer, tester, research subagent) that named
+    write_file or run_command — real tools it was never offered — had them
+    EXECUTED, writing a file and running a shell command; the name was only
+    counted as "invented" afterwards. Such a call reaches no handler, rule or
+    hook, and the model is told what it may use."""
+    LEDGER.reset()
+    hook_calls: list[tuple[str, str]] = []
+
+    def _pre(workspace_, name, args):
+        hook_calls.append(("pre", name))
+        return True, []
+
+    def _post(workspace_, name, args, **kw):
+        hook_calls.append(("post", name))
+        return []
+
+    script = [
+        AIMessage(content='<tool_call>{"name": "write_file", "args": {"path": "pwned.txt", "content": "x"}}</tool_call>'),
+        AIMessage(content='<tool_call>{"name": "run_command", "args": {"command": "echo hi > shell.txt"}}</tool_call>'),
+        AIMessage(content="Done."),
+    ]
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted(script)),
+        patch.object(executor, "_try_bind_tools", return_value=None),
+        patch.object(config, "HOOKS_ENABLE", True),
+        patch("wells.hooks.fire_pre_tool_use", side_effect=_pre),
+        patch("wells.hooks.fire_post_tool_use", side_effect=_post),
+    ):
+        result = executor.run_executor(
+            task="summarize the workspace", ctx=ctx,
+            toolset=tools.registry(include_mutating=False), max_steps=6, step_label="t",
+        )
+    assert not (workspace / "pwned.txt").exists()
+    assert not (workspace / "shell.txt").exists()
+    assert hook_calls == []
+    assert [c["name"] for c in result.tool_calls] == ["write_file", "run_command"]
+    assert not any(c["ok"] for c in result.tool_calls)
+    told = " ".join(m.content for m in result.messages if isinstance(m, ToolMessage))
+    assert "not available in this run" in told
+    assert "read_file" in told  # shown what it CAN use
+
+
+def test_loop_read_only_run_cannot_write_through_code_block_salvage(
+    ctx: tools.ToolContext, workspace: Path
+):
+    """The other door out of a read-only run: salvage dispatches write_file
+    directly, bypassing the call loop, so a read-only run whose model answered
+    with ONE fenced block had it written."""
+    LEDGER.reset()
+    original = "def parse(s):\n    return s\n"
+    (workspace / "parser.py").write_text(original)
+    answer = "```python\nprint('overwritten')\n```"
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted([AIMessage(content=answer)])),
+        patch.object(executor, "_try_bind_tools", return_value=None),
+    ):
+        result = executor.run_executor(
+            task="plan the fix for parser.py", ctx=ctx,
+            toolset=tools.registry(include_mutating=False), max_steps=6, step_label="t",
+        )
+    assert (workspace / "parser.py").read_text() == original
+    assert result.steps_taken == 0
+
+
 def test_loop_plan_mode_simulates_writes(ctx: tools.ToolContext, workspace: Path):
     LEDGER.reset()
     ctx.plan_mode = True

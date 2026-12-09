@@ -1653,6 +1653,7 @@ def _run_executor_impl(
     _last_call_key: str | None = None  # name+args of the previous call
     _last_call_repeat = 0  # consecutive repeats of that call
     _unknown_tool_streak = 0  # consecutive calls to a name not in toolset
+    _bad_call_streak = 0  # consecutive tool calls whose JSON failed to parse
     _known_tool_names = {t.name for t in toolset}
     _file_write_history: dict[str, str] = {}  # path → most recent full content written
     _drift_streak = 0  # consecutive low-similarity full rewrites of one path
@@ -1707,6 +1708,7 @@ def _run_executor_impl(
         """
         nonlocal llm, native_tools, structured_mode, model_name, _escalated
         nonlocal _unknown_tool_streak, _last_call_repeat, _last_call_key
+        nonlocal _bad_call_streak
         nonlocal _drift_streak, _drift_path, compact_prompt
         nonlocal ctx_drop_threshold, ctx_drop_target
         if _escalated:
@@ -1755,6 +1757,7 @@ def _run_executor_impl(
         model_name = esc_profile.label()
         # Fresh slate for the loop detectors — they described the old model.
         _unknown_tool_streak = 0
+        _bad_call_streak = 0
         _last_call_repeat = 0
         _last_call_key = None
         _drift_streak = 0
@@ -2000,7 +2003,9 @@ def _run_executor_impl(
             # nodes, subagents, the bench) are unaffected.
             salvage = (
                 _try_salvage_write(request if request is not None else task, llm_text)
-                if steps == 0 and llm_text
+                if steps == 0
+                and llm_text
+                and "write_file" in _known_tool_names  # a read-only run cannot be salvaged into writing
                 else None
             )
             if salvage:
@@ -2305,15 +2310,57 @@ def _run_executor_impl(
                     )
                 else:
                     obs_text = "[error: malformed tool call — missing name]"
+                _bad_call_streak += 1
                 history.append(
                     {"name": "?", "args": args, "ok": False, "output_preview": obs_text}
                 )
                 messages.append(
-                    _tool_message(obs_text, tool_call_id="parseerr", name="parse_error")
+                    _tool_message(
+                        obs_text,
+                        tool_call_id=call.get("id") or "parseerr",
+                        name="parse_error",
+                    )
                 )
+                if _bad_call_streak == 3:
+                    _ui(
+                        "warn",
+                        f"  [yellow]⚠ tool calls keep failing to parse "
+                        f"({_bad_call_streak} in a row) — showing the model "
+                        f"its broken JSON each time[/yellow]",
+                    )
+                if _bad_call_streak >= 6:
+                    if _try_escalate(
+                        f"kept emitting malformed tool calls "
+                        f"({_bad_call_streak}× in a row)"
+                    ):
+                        break
+                    _ui(
+                        "warn",
+                        "  [bold red]⛔ stuck loop — the model's tool calls "
+                        "could not be parsed 6 times in a row (arguments were "
+                        "not valid JSON), stopping the run[/bold red]",
+                    )
+                    return _stopped(
+                        "stuck_loop",
+                        "(stopped: the model's tool calls were malformed 6 "
+                        "times in a row — arguments were not valid JSON)",
+                    )
                 continue
 
+            _bad_call_streak = 0  # a parsed call clears the malformed-call streak
+
             _tool_meta[tcid] = (name, args)
+
+            # ── The run's toolset is authoritative ────────────────────────────
+            # The model was offered exactly `toolset`, but dispatch() resolves
+            # names against the GLOBAL registry. A tool that exists yet was
+            # never offered (write_file / run_command to a read-only planner,
+            # reviewer, tester or research subagent) used to EXECUTE and only
+            # afterwards be counted as an "invented" name. A call outside this
+            # run's toolset is refused below and never reaches a rule, a hook,
+            # the prefetch or a handler; it still feeds the invented-name
+            # streak that stops a model which keeps trying.
+            _out_of_scope = name not in _known_tool_names
 
             # ── Repeat-call tracking (feeds the stuck-loop backstop below) ──
             # Unlike _fail_patterns (which only counts *failed* shell commands),
@@ -2330,7 +2377,7 @@ def _run_executor_impl(
             # ── Rules gate: deterministic enforcement before execution ─────
             rule_notes: list[str] = []
             decision = None
-            if rules_engine is not None:
+            if rules_engine is not None and not _out_of_scope:
                 decision = rules_engine.check(name, args)
                 rule_notes = list(decision.notes)
                 if not decision.allow:
@@ -2401,7 +2448,7 @@ def _run_executor_impl(
             # subprocess. A prefetched read-only result (dispatched before
             # this call was reached) already passed this same check when it
             # was scheduled — see the prefetch eligibility filter above.
-            if config.HOOKS_ENABLE and _call_idx not in _prefetched:
+            if config.HOOKS_ENABLE and _call_idx not in _prefetched and not _out_of_scope:
                 from wells import hooks as _hooks_mod
 
                 hook_allowed, hook_reason = _hooks_mod.fire_pre_tool_use(
@@ -2438,6 +2485,14 @@ def _run_executor_impl(
             # re-dispatching — saves the tokens of a duplicate full output
             # and makes a re-read loop visible to the model immediately.
             _dedupe_hit = False
+            if _out_of_scope:
+                # Never dispatch a tool the run did not offer the model. The
+                # refusal looks like any other failed tool result, so the
+                # streak logic below can still coach and, eventually, stop a
+                # model that will not stay inside its menu.
+                result = tools.ToolResult(
+                    False, "", _out_of_scope_note(name, _known_tool_names)
+                )
             if result is None and config.DEDUPE_READS and name in _readonly_names:
                 _seen = _readonly_seen.get(call_key)
                 if _seen is not None and (rounds - _seen[0]) < _MASK_KEEP_ROUNDS:
@@ -2508,7 +2563,7 @@ def _run_executor_impl(
             # block it, only annotate the observation the model reads next
             # (same moment-of-relevance placement rules.py uses for its own
             # notes).
-            if config.HOOKS_ENABLE:
+            if config.HOOKS_ENABLE and not _out_of_scope:
                 from wells import hooks as _hooks_mod
 
                 _hook_notes = _hooks_mod.fire_post_tool_use(
@@ -3121,6 +3176,19 @@ def _try_bind_tools(llm, toolset: list[tools.ToolDef]):
         return None
 
 
+def _out_of_scope_note(name: str, offered: set[str]) -> str:
+    """The refusal a model gets for naming a tool this run never offered it."""
+    catalog = ", ".join(sorted(offered))
+    if getattr(tools, "_TOOLS_BY_NAME", {}).get(name) is None:
+        # Invented outright — the same wording dispatch() would have used.
+        return f"Unknown tool: {name}. The ONLY tools available in this run are: {catalog}."
+    return (
+        f"[HARNESS: '{name}' is not available in this run — it was not offered. "
+        f"The ONLY tools you can use here are: {catalog}. Pick one of those, or "
+        f"if none fits, stop and describe the blocker in plain text with no tool call.]"
+    )
+
+
 def _reply_ended_naturally(resp: BaseMessage) -> bool:
     """True when the model's reply stopped because it was finished.
 
@@ -3150,6 +3218,23 @@ def _extract_calls(resp: BaseMessage, *, native_tools: bool) -> list[dict]:
                 {
                     "name": tc.get("name"),
                     "args": tc.get("args") or tc.get("arguments") or {},
+                    "id": tc.get("id"),
+                }
+            )
+        # A native call whose arguments the provider could not parse is
+        # parked by LangChain in ``invalid_tool_calls`` with ``tool_calls``
+        # left empty. It is still a call the model made — and, on a strict
+        # provider, an id the next request must answer. Read as "no calls",
+        # it ended runs as "(no output)" or, on the conversational route, as
+        # a final answer made of whatever prose came with it (v0.5.0). Hand
+        # it to the parse-error path instead, under its own id.
+        for tc in getattr(resp, "invalid_tool_calls", None) or []:
+            calls.append(
+                {
+                    "_parse_error": json.dumps(
+                        {"name": tc.get("name"), "args": tc.get("args")},
+                        default=str,
+                    )[:1500],
                     "id": tc.get("id"),
                 }
             )
