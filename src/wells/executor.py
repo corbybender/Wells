@@ -42,6 +42,7 @@ import platform
 import shutil
 
 from wells import config, tools
+from wells.chat import is_small_talk
 from wells.compress import compress_output
 from wells.control import CONTROL, ui
 from wells.tokens import LEDGER, estimate_tokens
@@ -1419,6 +1420,8 @@ def _run_executor_impl(
     quiet: bool = False,
     stream: bool = False,
     images: list[str] | None = None,
+    conversational: bool = False,
+    request: str | None = None,
 ) -> ExecutorResult:
     """Run the agentic tool-calling loop until completion or the step cap.
 
@@ -1451,6 +1454,23 @@ def _run_executor_impl(
         Stream model text to stdout token-by-token as it is generated (used by
         the top-level auto path for perceived speed). Falls back to a normal
         invoke on any streaming error. Ignored when ``quiet`` is set.
+    conversational : bool, optional
+        The caller is an interactive chat turn that may be a question or a
+        greeting rather than a task (the TUI's auto route). A first reply
+        that is text with no tool call is then accepted as the final answer
+        instead of being coached back onto the tool protocol — but only on
+        evidence that the model *chose* text rather than being unable to
+        call a tool: native tool-calling (not text-fallback or structured),
+        a non-local profile, and a reply that ended on its own. Default
+        False: pipeline nodes, subagents and MCP runs ARE tasks, and prose
+        before any action is a premature finish exactly as before.
+    request : str, optional
+        The user's own message, when ``task`` carries harness-injected
+        context around it (previous-run summary, pinned files). Used only
+        where that decoration would mislead: the code-block salvage infers
+        its target filename from this text alone, and a message that is pure
+        small talk (a greeting, thanks, a ping) never needs a tool call, so
+        its text reply is final for every model.
     """
     _ui = (lambda *a, **k: None) if quiet else ui
     _act = (lambda s: None) if quiet else CONTROL.set_activity
@@ -1968,8 +1988,20 @@ def _run_executor_impl(
             # more rounds asking the model to do something it isn't going to
             # do. This still goes through the same rules gate a real write_file
             # call would hit, so it can't bypass confirm/block policy.
+            #
+            # The target filename is read from the user's OWN request, never
+            # from context the harness wrapped around it. On the auto route
+            # `task` arrives decorated with the previous run's summary and
+            # any pinned files — reproduced with a scripted model while
+            # tracing the "hi" report below: a question asked right after a
+            # task ("how do I reverse a list?", answered with ONE code block)
+            # had that block written over parser.py, a file the user never
+            # mentioned in that turn. Callers that pass a plain task (pipeline
+            # nodes, subagents, the bench) are unaffected.
             salvage = (
-                _try_salvage_write(task, llm_text) if steps == 0 and llm_text else None
+                _try_salvage_write(request if request is not None else task, llm_text)
+                if steps == 0 and llm_text
+                else None
             )
             if salvage:
                 path, content = salvage
@@ -2061,7 +2093,41 @@ def _run_executor_impl(
                     )
                 CONTROL.set_progress(step_label, steps, cap)
                 continue
-            if steps == 0 and llm_text and stall_nudges < config.STALL_NUDGE_MAX:
+            # …but that is only a stall when the request wanted action. The
+            # auto route's own system prefix tells the model "for questions or
+            # explanations: answer directly", and a greeting has no action to
+            # take at all. Observed live (2026-12-09): "hi" was answered
+            # correctly with "Hi! What would you like to work on?" — and the
+            # nudge below called that a protocol violation, printed a warning,
+            # and pressured a native tool-calling model into a make-work
+            # list_dir before a second, longer answer (3 model calls and ~20k
+            # tokens to say hello back). A text-only first reply is final when
+            # the request is pure small talk — no model can be "ignoring the
+            # protocol" by greeting, and a greeting cut short by a token
+            # limit is not something a "call a tool" nudge improves — or when
+            # the evidence says the model CHOSE text rather than being unable
+            # to call a tool: the conversational route, real native
+            # tool-calling, a non-local profile (the same signal that selects
+            # the compact prompt and the other small-model guardrails says
+            # this model still needs this one), and a reply that ended on its
+            # own rather than being cut off — and never while the user is
+            # cancelling (a stream cut by Escape hands back a PARTIAL reply).
+            # Every other caller and configuration nudges as before.
+            _text_reply_is_final = not CONTROL.cancelled() and (
+                is_small_talk(request or "")
+                or (
+                    conversational
+                    and native_tools
+                    and not compact_prompt
+                    and _reply_ended_naturally(resp)
+                )
+            )
+            if (
+                steps == 0
+                and llm_text
+                and stall_nudges < config.STALL_NUDGE_MAX
+                and not _text_reply_is_final
+            ):
                 stall_nudges += 1
                 _ui(
                     "warn",
@@ -3053,6 +3119,22 @@ def _try_bind_tools(llm, toolset: list[tools.ToolDef]):
     except Exception:
         # Other errors (e.g. provider quirks) -> be conservative, use text mode.
         return None
+
+
+def _reply_ended_naturally(resp: BaseMessage) -> bool:
+    """True when the model's reply stopped because it was finished.
+
+    A reply can also stop early — the token limit (``length`` /
+    ``max_tokens``), a content filter, a tool call the provider failed to
+    deliver — and none of those is a final answer. Providers name the normal
+    stop differently (OpenAI-style ``stop``, Anthropic's ``end_turn``); an
+    absent reason counts as normal, since scripted replies and several
+    providers omit it and only the known-bad values matter here.
+    """
+    md = getattr(resp, "response_metadata", None) or {}
+    reason = str(md.get("finish_reason") or md.get("stop_reason") or "")
+    reason = reason.strip().lower()
+    return not reason or reason.startswith("stop") or reason == "end_turn"
 
 
 def _extract_calls(resp: BaseMessage, *, native_tools: bool) -> list[dict]:

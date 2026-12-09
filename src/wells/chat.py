@@ -88,6 +88,62 @@ def _heuristic_classify(text: str) -> Intent | None:
 
 
 # ---------------------------------------------------------------------------
+# Small talk — free, no model call
+# ---------------------------------------------------------------------------
+
+# A message made of nothing but these words is social, not a request: a
+# greeting, thanks, a farewell, a "test"/"ping" checking the assistant is
+# alive. Nothing here is a yes/no answer or a consent word ("yes", "sure",
+# "do it", "go ahead", "continue", "please" are deliberately absent): those
+# answer a question the model just asked and usually MEAN "act now". Nor is
+# there an imperative that takes an object, so a message composed only of
+# these words cannot be read as "do something". The one deliberate trade:
+# "test" on its own can mean "run the tests" — and calling it small talk
+# only skips one coaching nudge (see executor), it never stops the model
+# from calling a tool if that is what it decides the user meant.
+_SMALL_TALK_WORDS = frozenset({
+    "hi", "hello", "hey", "heya", "hiya", "howdy", "yo", "sup", "greetings",
+    "good", "morning", "afternoon", "evening", "night", "day", "happy",
+    "holiday", "holidays",
+    "thanks", "thank", "you", "thx", "ty", "cheers", "ta", "appreciated",
+    "much", "many", "lots", "lot", "a", "so",
+    "ok", "okay", "k", "kk", "gotcha", "understood", "noted", "great",
+    "cool", "nice", "awesome", "perfect", "sounds", "fine", "alright",
+    "roger", "agreed", "brilliant", "sweet", "neat", "yay",
+    "bye", "byebye", "goodbye", "later", "see", "ya", "farewell", "ciao",
+    "adios",
+    "test", "testing", "ping", "pong",
+    "anyone", "there", "are", "is", "this", "thing", "on", "still",
+    "online", "alive",
+    "whats", "up", "new", "going", "happening", "how",
+    "wells", "assistant", "man", "buddy", "dude", "pal", "mate", "friend",
+    "bro", "guys",
+    "wow", "whoa", "haha", "lol", "help", "for", "your",
+})
+_SMALL_TALK_MAX_WORDS = 8
+_SMALL_TALK_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def is_small_talk(text: str) -> bool:
+    """True when ``text`` is pure small talk: a greeting, thanks, a farewell,
+    a liveness ping — a message that cannot be asking for any action.
+
+    Strict by design: EVERY word must come from the list above, so "hi, please
+    fix the bug in auth.py" is a task with a greeting on the front, and
+    anything carrying content (a path, a command, a code block, a slash
+    command) fails on that content. Punctuation, emoji and apostrophes
+    don't count as words ("what's up?" is fine).
+    """
+    text = (text or "").strip()
+    if not text or text.startswith("/"):
+        return False
+    words = _SMALL_TALK_WORD_RE.findall(text.replace("\u2019", "'").replace("'", "").lower())
+    if not words or len(words) > _SMALL_TALK_MAX_WORDS:
+        return False
+    return all(w in _SMALL_TALK_WORDS for w in words)
+
+
+# ---------------------------------------------------------------------------
 # LLM-based classification — fallback for ambiguous inputs
 # ---------------------------------------------------------------------------
 
@@ -133,6 +189,8 @@ def classify_intent(text: str, *, use_llm_fallback: bool = True) -> Intent:
     fall back to a cheap model call (unless ``use_llm_fallback=False``, in
     which case ambiguous → ``"auto"``).
     """
+    if is_small_talk(text):
+        return "auto"  # never architectural — and never worth a model call
     direct = _heuristic_classify(text)
     if direct is not None:
         return direct

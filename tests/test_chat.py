@@ -76,6 +76,66 @@ def test_classifier_cache_cleared():
 
 
 # ---------------------------------------------------------------------------
+# Small talk — a greeting can never be a request to act
+# ---------------------------------------------------------------------------
+
+SMALL_TALK = [
+    "hi",
+    "Hi!",
+    "hello",
+    "Hello there",
+    "hey wells",
+    "hey, what's up?",
+    "good morning 🙂",
+    "thanks",
+    "thank you so much",
+    "Thanks, bye!",
+    "ok",
+    "gotcha, thanks",
+    "test",
+    "ping",
+    "are you there?",
+    "anyone there?",
+    "is this thing on?",
+    "bye",
+    "see ya later",
+]
+
+NOT_SMALL_TALK = [
+    # Consent / resume: they answer a question the model asked, and
+    # usually MEAN "act now".
+    "yes", "no", "y", "sure", "do it", "go ahead", "please", "continue",
+    # A greeting bolted onto a real request.
+    "hi, please fix the bug in auth.py",
+    # Imperatives, including the ambiguous ones built from greeting words.
+    "test the login flow", "run tests", "test it", "push", "ok now deploy",
+    # Real questions deserve the model (and, for weak models, the nudge).
+    "what does parse() do?", "what can you do?",
+    # Never a slash command, never anything carrying content.
+    "/help", "hello\n```python\nprint(1)\n```", "", "   ", "👋",
+]
+
+
+@pytest.mark.parametrize("text", SMALL_TALK)
+def test_is_small_talk(text):
+    assert chat.is_small_talk(text), text
+
+
+@pytest.mark.parametrize("text", NOT_SMALL_TALK)
+def test_is_not_small_talk(text):
+    assert not chat.is_small_talk(text), text
+
+
+def test_small_talk_never_pays_for_the_llm_classifier(monkeypatch):
+    def _boom(text):
+        raise AssertionError(f"classifier LLM was called for {text!r}")
+
+    monkeypatch.setattr(chat, "_llm_classify", _boom)
+    assert classify_intent("hi", use_llm_fallback=True) == "auto"
+    assert classify_intent("thanks!", use_llm_fallback=True) == "auto"
+
+
+# ---------------------------------------------------------------------------
 # ConversationMemory
 # ---------------------------------------------------------------------------
 

@@ -5,6 +5,42 @@ Edit or prune freely; it is version-controlled with the code.
 
 ## Lessons Learned
 
+### 2026-12-09 — "hi" cost 3 model calls and a list_dir: the stall nudge is a guard with a false positive
+- A first reply with text and no tool call was treated as a protocol
+  violation on every route. But the interactive auto route (`cli._run_auto`)
+  *tells* the model to answer questions directly (`_AUTO_SYSTEM_PREFIX`), so
+  a correct greeting was warned at, nudged, and the model caved with a
+  make-work `list_dir` (live: 3 calls, ~20k tokens to say hello back).
+- Fix: the route declares the turn `conversational=True` and passes the
+  user's undecorated words as `request=`. The executor skips the nudge only
+  on evidence the model *chose* text: pure small talk (`chat.is_small_talk`,
+  any model), or conversational + native tool-calling + non-local profile +
+  a reply that ended on its own (`_reply_ended_naturally` — `finish_reason`
+  length/max_tokens/tool_calls is never a final answer). Pipeline nodes,
+  subagents, MCP and the bench never pass the flag, so they are unchanged.
+- Sibling hazard on the same path: code-block salvage inferred its target
+  filename from the *decorated* task (previous-run summary, pinned files), so
+  a question answered with ONE fenced block was written over a file that only
+  the previous run had named. Salvage now reads the filename from `request`.
+- Testing gotchas. (a) `_invoke_cancelable` polls the cancel flag *before*
+  it waits, so a model that cancels inside its own call returns None and the
+  loop exits before reply handling — a cancel test has to go through
+  `_stream_invoke`, which hands back the PARTIAL message. (b) The loop keeps
+  a `<working_memory>` HumanMessage at the END of `messages`; a scripted
+  model must look at the last non-WM message to see a nudge. (c) Always
+  diff ruff findings / test failures against an untouched `git archive HEAD`
+  export — 11 skills tests fail on this box because `~/.agents/skills/`
+  holds a real skill, so "empty workspace has no skills" cannot hold.
+- On this tree (shared with Windows), `uv run` on Linux silently REPLACED
+  the Windows-format `.venv` with a Linux one. Whichever OS syncs last owns
+  `.venv`; to leave the other OS's venv alone, point
+  `UV_PROJECT_ENVIRONMENT` outside the repo.
+- The globally installed `wells` (`uv tool`, `~/.local/share/uv/tools/
+  wells-agent`) is a SNAPSHOT of the code at install time. A fix in the
+  working tree does not reach it until `uv tool install --reinstall .` is
+  run from the repo — until then `wells` keeps the old behavior and the fix
+  looks like it failed.
+
 ### 2026-11-20 — Distribution: PyPI + binaries shipped; two real bugs found by shipping
 - PyPI name is **wells-agent** (bare `wells` taken). `bigbrain-memory` and
   `wells-index` also published (trusted publishing, OIDC, env `pypi`, no

@@ -824,6 +824,16 @@ def _run_auto(text: str, agent_state: dict, callbacks) -> None:
             system_prefix=system_prefix,
             stream=config.STREAM_OUTPUT,
             images=staged_images,
+            # This route answers questions AND performs tasks (see
+            # _AUTO_SYSTEM_PREFIX), and only the model knows which one this
+            # message is until it replies. Say so, or the executor treats a
+            # correct text-only answer to a question or a greeting as a
+            # protocol violation and coaches the model into make-work.
+            conversational=True,
+            # …and hand over the user's undecorated words: `task` carries the
+            # previous run's summary and pinned files, which must never be
+            # mistaken for files the user asked to touch in THIS turn.
+            request=text,
         )
 
         console.print()

@@ -1705,6 +1705,340 @@ def test_loop_gives_up_after_exhausting_stall_nudges(ctx: tools.ToolContext):
     assert result.steps_taken == 0
 
 
+# ---------------------------------------------------------------------------
+# Conversational turns — a text-only first reply is not always a stall
+# ---------------------------------------------------------------------------
+
+
+def _stall_nudges(result) -> list[str]:
+    """The stall-nudge coaching messages the loop delivered."""
+    return [
+        m.content
+        for m in result.messages
+        if isinstance(m, HumanMessage)
+        and "[HARNESS: You responded with text but called no tool" in (m.content or "")
+    ]
+
+
+def test_loop_conversational_greeting_is_final_for_native_model(ctx: tools.ToolContext):
+    """The live report (2026-12-09): a first-time user typed "hi". The model
+    answered "Hi! What would you like to work on?" — correct — and the
+    harness treated that as a protocol violation: warned, nudged, pressured
+    the model into a make-work list_dir, and printed a second, longer answer
+    (3 model calls, ~20k tokens, to say hello back). On the conversational
+    route a native tool-calling model that was handed the tools and replied
+    in text has *chosen* to end its turn."""
+    LEDGER.reset()
+    script = [
+        AIMessage(content="Hi! What would you like to work on?"),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "list_dir", "args": {"path": "."}, "id": "c1"}],
+        ),
+        AIMessage(content="I looked around the workspace."),
+    ]
+    calls: list[int] = []
+    warns: list[str] = []
+
+    def _fake(llm, messages):
+        calls.append(1)
+        return script[len(calls) - 1]
+
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_fake),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+        patch.object(executor, "ui", side_effect=lambda kind, msg="", **k: warns.append(msg)),
+    ):
+        result = executor.run_executor(
+            task="hi", ctx=ctx, max_steps=8, step_label="t",
+            conversational=True, request="hi",
+        )
+    assert len(calls) == 1
+    assert result.steps_taken == 0
+    assert result.stopped_reason == "done"
+    assert result.summary == "Hi! What would you like to work on?"
+    assert not _stall_nudges(result)
+    assert not any("no tool call" in w for w in warns)
+
+
+@pytest.mark.parametrize("text", ["hi", "hello!", "thanks, bye", "test"])
+def test_loop_small_talk_never_nudges_even_a_text_fallback_model(
+    ctx: tools.ToolContext, text: str
+):
+    """A greeting has no action to take, so no model — however weak — can
+    have "ignored the protocol" by answering it in prose. (Weak/local models
+    keep the nudge for everything else.)"""
+    LEDGER.reset()
+    calls: list[int] = []
+
+    def _fake(llm, messages):
+        calls.append(1)
+        return AIMessage(content="Hi! What would you like to work on?")
+
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_fake),
+        patch.object(executor, "_try_bind_tools", return_value=None),
+    ):
+        result = executor.run_executor(
+            task=text, ctx=ctx, max_steps=8, step_label="t",
+            conversational=True, request=text,
+        )
+    assert len(calls) == 1
+    assert result.steps_taken == 0
+    assert result.stopped_reason == "done"
+    assert result.summary == "Hi! What would you like to work on?"
+    assert not _stall_nudges(result)
+
+
+def test_loop_pipeline_callers_still_nudge_a_native_model(ctx: tools.ToolContext):
+    """Unchanged contract for every non-conversational caller (graph nodes,
+    subagents, MCP, the bench): the run IS a task, so prose before any
+    action is a premature finish and gets coached — native tools or not."""
+    LEDGER.reset()
+    script = [
+        AIMessage(content="### Step 1: read the file, then..."),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "read_file", "args": {"path": "maths.py"}, "id": "c1"}],
+        ),
+        AIMessage(content="Done: read the file."),
+    ]
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted(script)),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+    ):
+        result = executor.run_executor(
+            task="fix add()", ctx=ctx, max_steps=6, step_label="t"
+        )
+    assert result.steps_taken == 1
+    assert result.tool_calls[0]["name"] == "read_file"
+    assert len(_stall_nudges(result)) == 1
+
+
+def test_loop_conversational_local_model_prose_is_still_nudged(
+    ctx: tools.ToolContext,
+):
+    """The trust above is for models that really do tool-call. A local
+    profile can bind tools mechanically without the model honouring them —
+    its habit of describing the work instead of doing it is exactly what the
+    nudge exists for, so it keeps the nudge even on the conversational
+    route."""
+    LEDGER.reset()
+    script = [
+        AIMessage(content="Here is how you would do it: step one, step two..."),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "read_file", "args": {"path": "maths.py"}, "id": "c1"}],
+        ),
+        AIMessage(content="Done: read the file."),
+    ]
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted(script)),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+        patch.object(config, "STRUCTURED_OUTPUTS", False),
+        patch.object(config.providers, "load_profile", return_value=_local_ollama_profile()),
+        patch.object(config.providers, "get_chat_model", return_value=_FakeBindableLLM()),
+    ):
+        result = executor.run_executor(
+            task="fix add()", ctx=ctx, max_steps=6, step_label="t",
+            profile="LocalQwen3", conversational=True, request="fix add()",
+        )
+    assert result.steps_taken == 1
+    assert result.tool_calls[0]["name"] == "read_file"
+    assert len(_stall_nudges(result)) == 1
+
+
+def test_loop_conversational_truncated_reply_is_not_a_final_answer(
+    ctx: tools.ToolContext,
+):
+    """finish_reason=length means the model was cut off mid-answer, not that
+    it decided it was done — accepting that would print half a sentence as
+    the result. It still gets the nudge, so the model continues."""
+    LEDGER.reset()
+    script = [
+        AIMessage(
+            content="The fix is to", response_metadata={"finish_reason": "length"}
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "read_file", "args": {"path": "maths.py"}, "id": "c1"}],
+        ),
+        AIMessage(content="Done."),
+    ]
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted(script)),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+    ):
+        result = executor.run_executor(
+            task="fix add()", ctx=ctx, max_steps=6, step_label="t",
+            conversational=True, request="fix add()",
+        )
+    assert result.steps_taken == 1
+    assert len(_stall_nudges(result)) == 1
+
+
+@pytest.mark.parametrize(
+    "finish_reason, expect_nudged",
+    [("stop", False), ("length", True)],
+)
+def test_loop_conversational_streaming_reply_reads_finish_reason(
+    ctx: tools.ToolContext, finish_reason: str, expect_nudged: bool
+):
+    """The TUI streams, so the production path for the greeting bug is a
+    reply reassembled from chunks — "did it end on its own?" has to be read
+    from the metadata those chunks merge (langchain-openai puts each choice's
+    finish_reason on the chunk). A clean "stop" is a final answer; "length"
+    means the reply was cut off and it still gets nudged.
+
+    A question rather than a greeting, on purpose: pure small talk is final
+    however it ended, so only a non-small-talk request exercises this."""
+    from langchain_core.messages import AIMessageChunk
+
+    LEDGER.reset()
+    calls: list[int] = []
+
+    class _StreamingModel:
+        """ChatOpenAI-shaped stream: text chunk, then the chunk carrying the
+        finish reason. Once nudged, the model does some make-work."""
+
+        def stream(self, messages):
+            calls.append(1)
+            if len(calls) == 1:
+                yield AIMessageChunk(
+                    content="I can read and edit files, run commands, and search code."
+                )
+                yield AIMessageChunk(
+                    content="", response_metadata={"finish_reason": finish_reason}
+                )
+            elif len(calls) == 2:
+                yield AIMessageChunk(
+                    content="",
+                    tool_calls=[{"name": "list_dir", "args": {"path": "."}, "id": "c1"}],
+                    response_metadata={"finish_reason": "tool_calls"},
+                )
+            else:
+                yield AIMessageChunk(
+                    content="I looked around.", response_metadata={"finish_reason": "stop"}
+                )
+
+    with patch.object(executor, "_try_bind_tools", return_value=_StreamingModel()):
+        result = executor.run_executor(
+            task="what can you do?", ctx=ctx, max_steps=8, step_label="t",
+            stream=True, conversational=True, request="what can you do?",
+        )
+    assert bool(_stall_nudges(result)) is expect_nudged
+    if expect_nudged:
+        assert result.steps_taken == 1
+    else:
+        assert len(calls) == 1
+        assert result.steps_taken == 0
+        assert result.summary == (
+            "I can read and edit files, run commands, and search code."
+        )
+
+
+def test_loop_conversational_cancelled_greeting_reports_cancelled(
+    ctx: tools.ToolContext,
+):
+    """Escape mid-reply must not seal a half-delivered greeting as a finished
+    "done" answer.
+
+    Goes through the streaming path on purpose — that is what the TUI runs,
+    and it is the path where this can happen: a cancelled stream hands the
+    loop the PARTIAL message, whereas the non-streaming helper returns None
+    and the loop exits as "cancelled" before it ever looks at the reply.
+    """
+    from langchain_core.messages import AIMessageChunk
+
+    from wells.control import CONTROL
+
+    LEDGER.reset()
+    CONTROL.reset()
+
+    class _StreamCancelledMidReply:
+        """A model whose stream is cut by Escape after the first chunk."""
+
+        def stream(self, messages):
+            CONTROL.cancel()
+            yield AIMessageChunk(content="Hi! What would you like")
+
+    try:
+        with (
+            patch.object(executor, "_try_bind_tools", return_value=_StreamCancelledMidReply()),
+        ):
+            result = executor.run_executor(
+                task="hi", ctx=ctx, max_steps=8, step_label="t", stream=True,
+                conversational=True, request="hi",
+            )
+    finally:
+        CONTROL.reset()
+    assert result.stopped_reason == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# Code-block salvage must not write over files named by INJECTED context
+# ---------------------------------------------------------------------------
+
+
+def test_salvage_never_targets_a_file_named_only_by_injected_context(
+    ctx: tools.ToolContext, workspace: Path
+):
+    """Hazard found while tracing the "hi" report, reproduced here with a
+    scripted model. On the auto route the task is decorated with the previous
+    run's summary (and pinned files), so a question asked right after a task
+    — "how do I reverse a list?" — had the answer's ONE code block written
+    over parser.py: a file the user never mentioned in that turn, clobbered
+    by a reply to a question. Salvage may only target a file the user's own
+    request names."""
+    original = "def parse(s):\n    return s.strip()\n"
+    (workspace / "parser.py").write_text(original)
+    LEDGER.reset()
+    answer = "Use slicing:\n\n```python\nrev = lst[::-1]\n```\n"
+    request = "how do I reverse a list in python?"
+    decorated = (
+        "Context from previous action:\n"
+        "Goal: fix parse() in parser.py\nResult: fixed parse() in parser.py\n\n"
+        f"Current request:\n{request}"
+    )
+    with (
+        patch.object(config, "_invoke_with_retry", side_effect=_scripted([AIMessage(content=answer)])),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+    ):
+        result = executor.run_executor(
+            task=decorated, ctx=ctx, max_steps=6, step_label="t",
+            conversational=True, request=request,
+        )
+    assert (workspace / "parser.py").read_text() == original
+    assert result.steps_taken == 0
+    assert result.summary == answer.strip()  # the answer itself, unchanged
+    assert not _stall_nudges(result)
+
+
+def test_salvage_still_writes_a_file_named_by_the_request_itself(
+    ctx: tools.ToolContext, workspace: Path
+):
+    """The other direction, so the fix above can't silently disable salvage:
+    a model that answers "write tree.py" with the code in a chat block
+    (instead of a tool call) is still salvaged — the file is named by the
+    user's own words."""
+    LEDGER.reset()
+    request = "write tree.py that prints a tree"
+    with (
+        patch.object(
+            config, "_invoke_with_retry",
+            side_effect=_scripted([AIMessage(content="```python\nprint('tree')\n```")]),
+        ),
+        patch.object(executor, "_try_bind_tools", return_value=object()),
+    ):
+        result = executor.run_executor(
+            task=request, ctx=ctx, max_steps=6, step_label="t",
+            conversational=True, request=request,
+        )
+    assert (workspace / "tree.py").read_text() == "print('tree')\n"
+    assert result.steps_taken == 1
+    assert result.tool_calls[0]["salvaged"] is True
+
+
 def test_loop_plan_mode_simulates_writes(ctx: tools.ToolContext, workspace: Path):
     LEDGER.reset()
     ctx.plan_mode = True
